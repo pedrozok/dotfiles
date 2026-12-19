@@ -1,0 +1,51 @@
+# syntax=docker/sandbox-kit:3
+# Docker Sandboxes kit (v3 mixin) that ships my Claude Code config into a
+# sandbox built from the v3 `claude` workload. Canonical copies live under
+# files/home/.claude; install.sh symlinks the host's ~/.claude to them, so
+# this tree is the single source of truth. Everything in here must be a real
+# file - symlinks do not resolve inside the microVM.
+#
+# claude-kit.dockerfile copies files/home into /home/agent, except
+# settings.json: the claude workload rewrites ~/.claude/settings.json in an
+# install hook, so the kit stages mine and merges it over the seeded one
+# below. Mine wins on every key it sets; the workload keeps the keys only it
+# knows about (apiKeyHelper for proxy-managed auth, its desktop-app hooks).
+#
+# files/home/.claude/settings.json is the SANDBOX variant of the host's
+# .claude/settings.json: same permissions, attribution blanking, deny rules,
+# and statusline, but no hooks. Hooks are deliberately not shipped: they
+# execute shell commands with the agent's privileges on every tool call, so a
+# sandboxed agent that rewrites ~/.claude/settings.json gets a persistence
+# mechanism that fires without the user doing anything. Keep permission
+# changes in sync between the two files by hand.
+#
+# The statusline is shipped: it only runs when the TUI renders, and it reads
+# the harness JSON on stdin rather than gating tool calls.
+#
+# Opt in to hooks only if you accept that, by materializing the host files
+# into the kit tree without the host-only sandbox block (the hook entry runs
+# ~/.claude/hooks/guard.sh):
+#
+#   jq 'del(.sandbox, .model, .switchModelsOnFlag)' ../../.claude/settings.json > files/home/.claude/settings.json
+#   cp -R ../../.claude/hooks files/home/.claude/hooks
+#
+# Then recreate existing sandboxes (sbx rm <name>) to pick it up.
+schemaVersion: "3"
+kind: mixin
+displayName: Claude Code config
+description: Personal Claude Code skills, CLAUDE.md, settings, and statusline.
+
+# Orders this kit's install hook after the workload's settings seed.
+requires: ["claude"]
+
+capabilities:
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -e
+            cfg=/home/agent/.claude/settings.json
+            jq -s '.[0] * .[1]' "$cfg" /usr/local/share/claude-kit/settings.json > "$cfg.tmp"
+            mv "$cfg.tmp" "$cfg"
+          user: agent
+          description: Merge my settings.json over the one the claude workload seeds

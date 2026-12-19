@@ -1,0 +1,698 @@
+#!/bin/sh
+# ok, warn and fail always return 0, so "test && ok || fail" never runs both,
+# and messages print paths the way you type them (~/.npmrc), unexpanded.
+# shellcheck disable=SC2015,SC2088
+#
+# Check that this Mac still matches the secure setup: system protections,
+# security apps, accounts, dotfiles, git signing, SSH keys, npm, credentials,
+# AI agent settings and secrets left in projects. Only reads; changes nothing.
+#
+# Usage:
+#     security-check            run every check (about 20 seconds)
+#     security-check --help     show this help
+#
+# Every line is ok, warn (look at it) or FAIL (fix it), and each warn or FAIL
+# says how to fix it. A summary at the end repeats what needs attention.
+# Exits 1 when anything FAILed.
+#
+# Environment:
+#     SECURITY_CHECK_PROJECTS   folders scanned for secrets, space-separated
+#                               (default: ~/Dev)
+#     NO_COLOR                  set to turn colours off
+
+set -u
+
+case "${1:-}" in
+-h | --help)
+  sed -n '6,21p' "$0" | sed 's/^# \{0,1\}//'
+  exit 0
+  ;;
+esac
+
+TMP=$(mktemp -d) || {
+  echo "security-check: could not create a temporary folder" >&2
+  exit 2
+}
+trap 'rm -rf "$TMP"' EXIT
+: >"$TMP/ok"
+: >"$TMP/warn"
+: >"$TMP/fail"
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  G=$(printf '\033[32m') Y=$(printf '\033[33m') R=$(printf '\033[31m') D=$(printf '\033[2m') B=$(printf '\033[1m') N=$(printf '\033[0m')
+  CL=$(printf '\r\033[K')
+else
+  G='' Y='' R='' D='' B='' N='' CL=''
+fi
+
+# Results go to files, not variables, so checks run inside pipelines still count.
+ok() {
+  echo x >>"$TMP/ok"
+  printf '%s  %sok%s    %s\n' "$CL" "$G" "$N" "$1"
+}
+warn() {
+  printf '%s|%s\n' "$1" "${2:-}" >>"$TMP/warn"
+  printf '%s  %swarn%s  %s\n' "$CL" "$Y" "$N" "$1"
+  [ -z "${2:-}" ] || printf '        %sfix: %s%s\n' "$D" "$2" "$N"
+}
+fail() {
+  printf '%s|%s\n' "$1" "${2:-}" >>"$TMP/fail"
+  printf '%s  %sFAIL%s  %s\n' "$CL" "$R" "$N" "$1"
+  [ -z "${2:-}" ] || printf '        %sfix: %s%s\n' "$D" "$2" "$N"
+}
+info() { printf '%s  %sinfo%s  %s\n' "$CL" "$D" "$N" "$1"; }
+# Shown only in a terminal, and overwritten by the next result line.
+progress() { [ -z "$CL" ] || printf '  %s...   %s%s' "$D" "$1" "$N"; }
+section() { printf '\n%s%s%s\n' "$B" "$1" "$N"; }
+has() { command -v "$1" >/dev/null 2>&1; }
+short() {
+  case "$1" in
+  "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+  *) printf '%s' "$1" ;;
+  esac
+}
+
+# $0 may be a symlink in ~/.local/bin; the dotfiles checks need the repo.
+self=$0
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case "$target" in
+  /*) self=$target ;;
+  *) self=$(dirname "$self")/$target ;;
+  esac
+done
+DOTFILES=$(cd "$(dirname "$self")/.." && pwd)
+DF=$(short "$DOTFILES")
+
+OP_SOCK="$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+FW=/usr/libexec/ApplicationFirewall/socketfilterfw
+SU_PLIST=/Library/Preferences/com.apple.SoftwareUpdate
+LOGIN_PLIST=/Library/Preferences/com.apple.loginwindow
+
+printf '%sSecurity check%s  %s, macOS %s, %s\n' "$B" "$N" \
+  "$(scutil --get ComputerName 2>/dev/null || hostname)" "$(sw_vers -productVersion 2>/dev/null || echo '?')" "$(date '+%Y-%m-%d %H:%M')"
+
+section "1. System protections"
+
+case "$(fdesetup status 2>/dev/null)" in
+*'FileVault is On'*) ok "FileVault disk encryption is on" ;;
+*'FileVault is Off'*) fail "FileVault disk encryption is off" "System Settings > Privacy & Security > FileVault > Turn On" ;;
+*) warn "Could not read the FileVault status" "run: fdesetup status" ;;
+esac
+
+case "$(csrutil status 2>/dev/null)" in
+*'status: enabled'*) ok "System Integrity Protection is on" ;;
+*'status: '*) fail "System Integrity Protection is off" "restart into Recovery, open Terminal, run: csrutil enable" ;;
+*) warn "Could not read the System Integrity Protection status" "run: csrutil status" ;;
+esac
+
+case "$(spctl --status 2>/dev/null)" in
+'assessments enabled') ok "Gatekeeper only opens signed and notarized apps" ;;
+'assessments disabled') fail "Gatekeeper is off" "sudo spctl --global-enable" ;;
+*) warn "Could not read the Gatekeeper status" "run: spctl --status" ;;
+esac
+
+case "$(profiles status -type enrollment 2>/dev/null)" in
+*'MDM enrollment: No'*) ok "No device management profile installed" ;;
+*'MDM enrollment: Yes'*) warn "This Mac is managed by an organisation (MDM)" "expected only on a company Mac; otherwise ask who installed it" ;;
+*) warn "Could not read the device management status" ;;
+esac
+
+# macOS saves the result of its daily background check; reading it is instant and,
+# unlike softwareupdate -l, draws nothing on the terminal.
+days_since() {
+  then=$(date -j -f '%Y-%m-%d' "$1" +%s 2>/dev/null || date -d "$1" +%s 2>/dev/null) || return 1
+  echo $((($(date +%s) - then) / 86400))
+}
+# plutil prints an array's length for raw output.
+pending=$(plutil -extract RecommendedUpdates raw -o - "$SU_PLIST.plist" 2>/dev/null)
+checked=$(defaults read "$SU_PLIST" LastSuccessfulDate 2>/dev/null)
+checked=${checked%% *}
+case "$pending" in
+'' | *[!0-9]*)
+  printf '  %s...   asking Apple for updates (no saved result on this Mac)%s\n' "$D" "$N"
+  updates=$(softwareupdate -l 2>&1 </dev/null)
+  case "$updates" in
+  *'No new software available'*) ok "macOS is up to date" ;;
+  *'* Label'*) fail "macOS has $(printf '%s\n' "$updates" | grep -c '^\* Label') update(s) waiting" "System Settings > General > Software Update" ;;
+  *) warn "Could not check for macOS updates: $(printf '%s\n' "$updates" | sed '/^$/d' | tail -1)" "check your connection, then open System Settings > General > Software Update" ;;
+  esac
+  ;;
+0) ok "macOS is up to date${checked:+ (checked $checked)}" ;;
+*) fail "macOS has $pending update(s) waiting" "System Settings > General > Software Update" ;;
+esac
+age=$(days_since "$checked")
+[ -n "$age" ] && [ "$age" -gt 7 ] &&
+  warn "macOS last looked for updates $age days ago ($checked)" "open System Settings > General > Software Update to check now"
+
+off=""
+unset_keys=""
+for key in AutomaticDownload AutomaticallyInstallMacOSUpdates CriticalUpdateInstall ConfigDataInstall; do
+  case "$(defaults read "$SU_PLIST" "$key" 2>/dev/null)" in
+  1) ;;
+  0) off="$off $key" ;;
+  *) unset_keys="$unset_keys $key" ;;
+  esac
+done
+if [ -n "$off" ]; then
+  fail "Some automatic updates are off:$off" "System Settings > General > Software Update > Automatic Updates: turn every switch on"
+elif [ -n "$unset_keys" ]; then
+  warn "Could not confirm automatic updates:$unset_keys" "System Settings > General > Software Update > Automatic Updates: turn every switch on"
+else
+  ok "Automatic updates are on, including security responses"
+fi
+
+case "$("$FW" --getglobalstate 2>/dev/null)" in
+*'is enabled'*) ok "Firewall is on" ;;
+*'is disabled'*) fail "Firewall is off" "System Settings > Network > Firewall > on" ;;
+*) warn "Could not read the firewall status" "run: $FW --getglobalstate" ;;
+esac
+
+case "$("$FW" --getstealthmode 2>/dev/null)" in
+*[Ss]'tealth mode is on'*) ok "Stealth mode is on (the Mac ignores pings and probes)" ;;
+*[Ss]'tealth mode is off'*) fail "Stealth mode is off" "sudo $FW --setstealthmode on" ;;
+*) warn "Could not read the firewall's stealth mode" "run: $FW --getstealthmode" ;;
+esac
+
+signed=$("$FW" --getallowsigned 2>/dev/null)
+case "$signed" in
+*'downloaded signed software DISABLED'* | *'downloaded signed software disabled'*) ok "Downloaded apps must ask before accepting connections" ;;
+*'downloaded signed software ENABLED'* | *'downloaded signed software enabled'*)
+  fail "Downloaded signed apps accept incoming connections without asking" "sudo $FW --setallowsignedapp off" ;;
+*) warn "Could not read the firewall's setting for downloaded apps" ;;
+esac
+
+lock=$(sysadminctl -screenLock status 2>&1)
+case "$lock" in
+*'screenLock delay is immediate'*) ok "Password is required as soon as the screen locks" ;;
+*'screenLock delay is'* | *'screenLock is off'*) fail "The password is not required immediately: ${lock##*] }" "System Settings > Lock Screen > Require password after screen saver begins or display is turned off > Immediately" ;;
+*) warn "Could not read the screen lock setting" "run: sysadminctl -screenLock status" ;;
+esac
+
+[ "$(defaults read "$LOGIN_PLIST" GuestEnabled 2>/dev/null)" = 1 ] &&
+  fail "The guest account is on" "System Settings > Users & Groups > Guest User > off" ||
+  ok "Guest account is off"
+
+[ -n "$(defaults read "$LOGIN_PLIST" autoLoginUser 2>/dev/null)" ] &&
+  fail "Automatic login is on" "System Settings > Users & Groups > Automatically log in as > Off" ||
+  ok "Automatic login is off"
+
+# macOS keeps this setting in different places across versions; any one saying on is enough.
+FMM_PATH="System Settings > [your name] > iCloud > See All > Find My Mac"
+fmm=$(plutil -convert xml1 -o - "$HOME/Library/Preferences/MobileMeAccounts.plist" 2>/dev/null |
+  grep -B4 '<string>FIND_MY_MAC</string>' | grep -A1 '<key>Enabled</key>' | sed -n -E 's/.*<(true|false)\/>.*/\1/p' | head -1)
+nvram fmm-mobileme-token-FMM >/dev/null 2>&1 && fmm=true
+[ "$(defaults read /Library/Preferences/com.apple.FindMyMac FMMEnabled 2>/dev/null)" = 1 ] && fmm=true
+case "$fmm" in
+true) ok "Find My Mac is on" ;;
+false) warn "Find My Mac is off" "$FMM_PATH > Turn On" ;;
+*) info "Find My Mac can't be read from the command line here; check it is on in $FMM_PATH" ;;
+esac
+
+case "$(defaults read com.apple.sharingd DiscoverableMode 2>/dev/null || echo 'Contacts Only')" in
+Everyone*) fail "AirDrop accepts files from everyone" "Control Center > AirDrop > Contacts Only" ;;
+Off) ok "AirDrop is off" ;;
+*) ok "AirDrop accepts files from contacts only" ;;
+esac
+
+# netstat sees every listener, lsof only names this user's processes.
+netstat -an -p tcp 2>/dev/null >"$TMP/netstat"
+awk '$6 == "LISTEN" { print $4 }' "$TMP/netstat" |
+  grep -v -E '^(127\.0\.0\.1|::1|fe80)' | sed -E 's/.*\.([0-9]+)$/\1/' | sort -un >"$TMP/ports"
+lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { n = split($9, a, ":"); print a[n], $1 }' | sort -u >"$TMP/owners"
+exposed=0
+while IFS= read -r port; do
+  [ -n "$port" ] || continue
+  owner=$(awk -v p="$port" '$1 == p { print $2; exit }' "$TMP/owners")
+  [ "$owner" = rapportd ] && continue
+  exposed=1
+  case "$port" in
+  22) fail "Remote Login (SSH server) is on" "System Settings > General > Sharing > Remote Login > off" ;;
+  445 | 548) fail "File Sharing is on (port $port)" "System Settings > General > Sharing > File Sharing > off" ;;
+  5900) fail "Screen Sharing is on" "System Settings > General > Sharing > Screen Sharing > off" ;;
+  3283) fail "Remote Management is on" "System Settings > General > Sharing > Remote Management > off" ;;
+  631) fail "Printer Sharing is on" "System Settings > General > Sharing > Printer Sharing > off" ;;
+  5000 | 7000) warn "AirPlay Receiver is on (port $port)" "System Settings > General > AirDrop & Handoff > AirPlay Receiver > off, unless you use it" ;;
+  *) warn "${owner:-A system service} is listening on port $port from the network" "if you don't recognise it, look it up with: lsof -nP -iTCP:$port" ;;
+  esac
+done <"$TMP/ports"
+if [ ! -s "$TMP/netstat" ]; then
+  warn "Could not read which ports are open to the network" "run: netstat -an -p tcp"
+elif [ "$exposed" -eq 0 ]; then
+  ok "Nothing is reachable from the network except Handoff"
+fi
+
+if has curl; then
+  if curl -fsS --max-time 8 https://test.nextdns.io 2>/dev/null | grep -q '"status": *"ok"'; then
+    ok "DNS goes through NextDNS (known malicious domains are blocked)"
+  else
+    quad9=$(curl -fsSL --max-time 8 https://on.quad9.net 2>/dev/null)
+    case "$quad9" in
+    *'NOT using'*) warn "DNS does not go through a filtering resolver" "install the Quad9 or NextDNS profile (ignore this while a VPN is connected)" ;;
+    *[Yy][Ee][Ss]*) ok "DNS goes through Quad9 (known malicious domains are blocked)" ;;
+    *) warn "Could not check which DNS resolver is in use" "open on.quad9.net or test.nextdns.io in a browser" ;;
+    esac
+  fi
+fi
+
+section "2. Security apps"
+
+exts=$(systemextensionsctl list 2>/dev/null)
+case "$exts" in
+*'extension(s)'*)
+  for pair in "com.eset.endpoint:ESET file scanning" "com.eset.network:ESET web and email protection" \
+    "com.eset.firewall:ESET network protection" "com.objective-see.lulu.extension:LuLu outgoing firewall"; do
+    id=${pair%%:*}
+    name=${pair#*:}
+    line=$(printf '%s\n' "$exts" | grep "$id")
+    case "$line" in
+    *'[activated enabled]'*) ok "$name is running ($(printf '%s' "$line" | sed -E 's/.*\(([^/)]*).*/\1/'))" ;;
+    '') fail "$name is not installed" "install it, then approve its extension in System Settings > General > Login Items & Extensions" ;;
+    *) fail "$name is installed but not running" "System Settings > General > Login Items & Extensions: turn it on, then restart" ;;
+    esac
+  done
+  versions=$(printf '%s\n' "$exts" | grep 'com.eset.' | sed -E 's/.*\(([^/)]*).*/\1/' | sort -u | wc -l | tr -d ' ')
+  [ "$versions" -gt 1 ] && warn "ESET components are on different versions" "open ESET and check for updates"
+  ;;
+*) warn "Could not read the installed system extensions (ESET, LuLu)" "run: systemextensionsctl list" ;;
+esac
+
+if [ -d /Applications/1Password.app ]; then
+  ok "1Password is installed"
+  [ -S "$OP_SOCK" ] && ok "1Password SSH agent is running" ||
+    fail "1Password SSH agent is not running" "1Password > Settings > Developer > Use the SSH agent"
+else
+  fail "1Password is not installed" "download it from 1password.com"
+fi
+
+if has brew; then
+  casks=$(brew list --cask 2>/dev/null)
+  for pair in "blockblock:BlockBlock (alerts when something sets itself to start automatically)" \
+    "knockknock:KnockKnock (lists everything that starts automatically)" \
+    "reikey:ReiKey (alerts on keyboard taps used by keyloggers)"; do
+    app=${pair%%:*}
+    printf '%s\n' "$casks" | grep -qx "$app" &&
+      ok "${pair#*:} is installed" ||
+      fail "${pair#*:} is not installed" "brew install --cask $app"
+  done
+
+  progress "checking Homebrew for updates"
+  outdated=$(brew outdated --greedy --quiet 2>/dev/null)
+  if [ -z "$outdated" ]; then
+    ok "Every Homebrew app and tool is up to date"
+  else
+    warn "$(printf '%s\n' "$outdated" | wc -l | tr -d ' ') Homebrew item(s) have updates: $(printf '%s\n' "$outdated" | tr '\n' ' ' | sed 's/ *$//')" "brew upgrade && brew upgrade --cask --greedy"
+  fi
+
+  trusted=$(brew trust 2>/dev/null | sed -n '/Trusted taps:/,$p' | grep -v ':$' | sed 's/^ *//' | tr '\n' ' ' | sed 's/ *$//')
+  info "Third-party Homebrew taps and casks you trust: ${trusted:-none}"
+else
+  fail "Homebrew is not installed" "see brew.sh"
+fi
+
+section "3. Your account"
+
+if id -Gn | tr ' ' '\n' | grep -qx admin; then
+  warn "Your daily account is an administrator" "optional: create a separate admin account, then untick 'Allow this user to administer this computer' for this one"
+else
+  ok "Your daily account is a standard user (malware cannot use your password to become root)"
+fi
+
+if [ -f /etc/pam.d/sudo_local ] && grep -q '^auth.*pam_tid' /etc/pam.d/sudo_local; then
+  ok "Touch ID approves sudo"
+else
+  info "Touch ID for sudo is not set up (optional)"
+fi
+
+section "4. Dotfiles and shell"
+
+changes=$(git -C "$DOTFILES" status --short 2>/dev/null | awk '{ print $2 }' | tr '\n' ' ' | sed 's/ *$//')
+[ -z "$changes" ] &&
+  ok "Dotfiles repo has no uncommitted changes" ||
+  warn "Dotfiles repo has uncommitted changes: $changes" "git -C $DF diff, then commit or discard"
+
+"$DOTFILES/install.sh" --dry-run all </dev/null 2>/dev/null | grep -E '^  (link|relink|would|add|differs|skip|copy|seed|migrate|prune) ' >"$TMP/missing"
+if [ -s "$TMP/missing" ]; then
+  sed -E -e 's/^ +would prompt for git user\.name.*/git name and email/' \
+    -e 's/^ +would prompt for the SSH signing key.*/git signing key/' \
+    -e 's/^ +skip +([A-Za-z0-9_-]+)@[A-Za-z0-9_-]+ \(codex.*/Codex plugin \1/' \
+    -e 's/^ +relink +(.*) \(was -> .*/\1/' \
+    -e 's/^ +(link|copy|seed) +(.*) -> .*/\2/' \
+    -e 's/^ +(skip|migrate) +(.*) \(.*/\2/' \
+    -e 's/^ +differs +(.*) has .*/\1/' \
+    -e 's/^ +add +(.*) [^ ]*$/\1/' \
+    -e 's/^ +[a-z]+ +//' "$TMP/missing" |
+    while IFS= read -r item; do short "$item"; echo; done | awk '!seen[$0]++' >"$TMP/steps"
+  count=$(wc -l <"$TMP/steps" | tr -d ' ')
+  list=$(head -6 "$TMP/steps" | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+  [ "$count" -gt 6 ] && list="$list and $((count - 6)) more"
+  warn "$count dotfiles item(s) not installed: $list" "run $DF/install.sh (to preview the changes: install.sh --dry-run all)"
+else
+  ok "Every dotfiles module is installed"
+fi
+
+case "${HOMEBREW_CASK_OPTS:-}" in
+*--require-sha*) ok "Homebrew refuses apps without a checksum" ;;
+*) fail "Homebrew accepts apps without a checksum" "run this from a terminal that loaded your .zshrc" ;;
+esac
+[ "${HOMEBREW_NO_ANALYTICS:-}" = 1 ] &&
+  ok "Homebrew analytics are off" ||
+  fail "Homebrew analytics are on" "run this from a terminal that loaded your .zshrc"
+
+if [ -f "$HOME/.zshrc.local" ]; then
+  n=$(awk '
+    /^[[:space:]]*#/ { next }
+    {
+      sub(/^[[:space:]]*(export[[:space:]]+)?/, "")
+      if (!match($0, /^[A-Za-z_][A-Za-z0-9_]*=/)) next
+      name = toupper(substr($0, 1, RLENGTH - 1))
+      value = substr($0, RLENGTH + 1)
+      sub(/^["\047]/, "", value)
+    }
+    name ~ /TOKEN|SECRET|API_KEY|APIKEY|PASSWORD/ && value !~ /^($|["\047$[:space:]]|op:\/\/)/ { n++ }
+    END { print n + 0 }' "$HOME/.zshrc.local")
+  [ "$n" -eq 0 ] &&
+    ok "~/.zshrc.local has no lines that look like secrets" ||
+    fail "~/.zshrc.local sets $n token, secret or password variable(s) to a literal value" "move secrets into 1Password and load them with withsecrets or op run"
+fi
+
+section "5. Git"
+
+expect() {
+  value=$(git -C "$HOME" config --get "$1" 2>/dev/null)
+  [ "$value" = "$2" ] &&
+    ok "$3" ||
+    fail "$4 (git $1 is '${value:-not set}')" "relink your dotfiles: $DF/install.sh git"
+}
+expect commit.gpgsign true "Every commit is signed" "Commits are not signed"
+expect tag.gpgsign true "Every tag is signed" "Tags are not signed"
+expect gpg.format ssh "Signing uses your SSH key" "Signing is not set to SSH"
+expect transfer.fsckObjects true "Git checks objects it receives" "Git does not check objects it receives"
+expect fetch.fsckObjects true "Git checks objects it fetches" "Git does not check objects it fetches"
+expect safe.bareRepository explicit "Git ignores bare repositories hidden inside folders" "Git trusts bare repositories inside folders"
+
+program=$(git -C "$HOME" config --get gpg.ssh.program 2>/dev/null)
+[ -n "$program" ] && [ -x "$program" ] &&
+  ok "Signatures go through 1Password ($(basename "$program"))" ||
+  fail "The signing program is missing: '${program:-not set}'" "install 1Password, then relink your dotfiles: $DF/install.sh git"
+
+case "$(git -C "$HOME" config --get user.signingkey 2>/dev/null)" in
+ssh-* | sk-ssh-*) ok "A signing key is set" ;;
+*) fail "No signing key is set, so commits will fail" "$DF/install.sh git, and paste the public key from 1Password" ;;
+esac
+
+section "6. SSH keys and GitHub"
+
+found=0
+for file in "$HOME"/.ssh/*; do
+  [ -f "$file" ] || continue
+  head -1 "$file" 2>/dev/null | grep -q -- '-----BEGIN .*PRIVATE KEY' || continue
+  # A hardware-backed key's file is only a handle; its .pub starts with sk-.
+  if head -c 3 "$file.pub" 2>/dev/null | grep -q '^sk-'; then
+    ok "Hardware-key handle (useless without the key): $(basename "$file")"
+  else
+    fail "Private key file on disk: $(short "$file")" "import it into 1Password as an SSH key, then delete the file"
+    found=1
+  fi
+done
+[ "$found" -eq 0 ] && ok "No private key files in ~/.ssh"
+
+if [ -f "$HOME/.ssh/config" ]; then
+  grep -q -i -E '^[[:space:]]*IdentityAgent([[:space:]]*=[[:space:]]*|[[:space:]]+).*2BUA8C4S2C\.com\.1password' "$HOME/.ssh/config" &&
+    ok "SSH uses the 1Password agent" ||
+    fail "SSH does not use the 1Password agent" "add IdentityAgent with the 1Password socket under Host * in ~/.ssh/config"
+  grep -q -i -E '^[[:space:]]*ForwardAgent([[:space:]]*=[[:space:]]*|[[:space:]]+)"?yes("|[[:space:]]|$)' "$HOME/.ssh/config" &&
+    fail "SSH forwards your agent to servers" "set ForwardAgent no in ~/.ssh/config" ||
+    ok "SSH does not forward your agent to servers"
+else
+  fail "There is no ~/.ssh/config" "create it with IdentityAgent set to the 1Password socket under Host *"
+fi
+
+hello=$(ssh -o ConnectTimeout=10 -T git@github.com </dev/null 2>&1)
+user=$(printf '%s' "$hello" | sed -n -E 's/^Hi ([^!]+)!.*/\1/p')
+if [ -n "$user" ]; then
+  ok "SSH to GitHub works as $user"
+else
+  fail "SSH to GitHub failed: $(printf '%s' "$hello" | tail -1)" "unlock 1Password and run: ssh -T git@github.com"
+fi
+
+if [ -n "$user" ]; then
+  if ! SSH_AUTH_SOCK="$OP_SOCK" ssh-add -L >"$TMP/agent" 2>/dev/null; then
+    warn "Could not list the keys in 1Password" "unlock 1Password and run this again"
+  elif curl -fsS --max-time 10 "https://github.com/$user.keys" -o "$TMP/github.raw" 2>/dev/null; then
+    awk '{ print $2 }' "$TMP/agent" >"$TMP/ours"
+    cat "$HOME"/.ssh/*.pub 2>/dev/null | awk '{ print $2 }' >>"$TMP/ours"
+    sort -u "$TMP/ours" -o "$TMP/ours"
+    awk '{ print $2 }' "$TMP/github.raw" | sort -u >"$TMP/github"
+    stale=$(comm -23 "$TMP/github" "$TMP/ours" | wc -l | tr -d ' ')
+    [ "$stale" -eq 0 ] &&
+      ok "Every SSH key on your GitHub account is one of yours" ||
+      fail "$stale SSH key(s) on GitHub are not in 1Password (probably old ones)" "GitHub > Settings > SSH and GPG keys: delete the keys you no longer use"
+  else
+    warn "Could not download your public keys from GitHub" "check your connection and run this again"
+  fi
+fi
+
+if has gh; then
+  status=$(gh auth status 2>&1)
+  case "$status" in
+  *'Logged in to github.com'*)
+    ok "The GitHub CLI is signed in"
+    case "$status" in
+    *'protocol: ssh'*) ok "The GitHub CLI uses SSH for git" ;;
+    *) warn "The GitHub CLI does not use SSH for git" "gh config set git_protocol ssh" ;;
+    esac
+    case "$status" in
+    *"'workflow'"*) warn "The GitHub CLI token can change Actions workflows" "gh auth refresh --remove-scopes workflow, unless you edit workflows with gh" ;;
+    *) ok "The GitHub CLI token cannot change Actions workflows" ;;
+    esac
+
+    email=$(git -C "$HOME" config --get user.email 2>/dev/null)
+    remote=$(git -C "$DOTFILES" remote get-url origin 2>/dev/null | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')
+    sha=$(git -C "$DOTFILES" log -1 --author="$email" --format=%H 2>/dev/null)
+    if [ -n "$sha" ] && [ -n "$remote" ]; then
+      case "$(gh api "repos/$remote/commits/$sha" --jq .commit.verification.verified 2>/dev/null)" in
+      true) ok "GitHub shows your last dotfiles commit as Verified" ;;
+      false) fail "GitHub does not show your last dotfiles commit as Verified" "GitHub > Settings > SSH and GPG keys > New SSH key, type Signing Key, paste your public key" ;;
+      *) info "Your last dotfiles commit is not on GitHub yet, so signing could not be confirmed" ;;
+      esac
+    fi
+    ;;
+  *) fail "The GitHub CLI is not signed in" "gh auth login -h github.com -p ssh -w --skip-ssh-key" ;;
+  esac
+else
+  info "The GitHub CLI is not installed"
+fi
+
+section "7. Node and npm"
+
+if has npm; then
+  info "Node $(node --version 2>/dev/null)"
+  version=$(npm --version 2>/dev/null)
+  major=${version%%.*}
+  minor=${version#*.}
+  minor=${minor%%.*}
+  if [ "$major" -gt 11 ] 2>/dev/null || { [ "$major" -eq 11 ] && [ "$minor" -ge 10 ]; } 2>/dev/null; then
+    ok "npm $version understands all the install safety settings"
+  else
+    fail "npm $version ignores the release-age and git settings" "npm install -g npm@latest (needs 11.10 or later)"
+  fi
+  [ "$(npm config get ignore-scripts 2>/dev/null)" = true ] &&
+    ok "Packages cannot run install scripts" ||
+    fail "Packages can run install scripts" "$DF/install.sh npm"
+  age=$(npm config get min-release-age 2>/dev/null)
+  case "$age" in
+  '' | null | undefined | 0) fail "npm installs package versions the moment they are published" "$DF/install.sh npm" ;;
+  *) ok "npm skips versions younger than $age days" ;;
+  esac
+  [ "$(npm config get allow-git 2>/dev/null)" = none ] &&
+    ok "npm refuses dependencies fetched from git" ||
+    fail "npm allows dependencies fetched from git" "$DF/install.sh npm"
+
+  if has pnpm; then
+    [ "$(pnpm config get ignore-scripts 2>/dev/null)" = true ] &&
+      ok "pnpm cannot run install scripts" ||
+      fail "pnpm can run install scripts" "run this from a terminal that loaded your .zshrc"
+    age=$(pnpm config get minimum-release-age 2>/dev/null)
+    case "$age" in
+    '' | *[!0-9]*) fail "pnpm installs versions younger than 7 days (minimum-release-age is unset; pnpm's default is 1 day)" "run this from a terminal that loaded your .zshrc" ;;
+    *)
+      [ "$age" -ge 10080 ] &&
+        ok "pnpm skips versions younger than $((age / 1440)) days" ||
+        fail "pnpm installs versions younger than 7 days (minimum-release-age is $age minutes)" "run this from a terminal that loaded your .zshrc"
+      ;;
+    esac
+    # Unset means pnpm's default, which blocks them.
+    [ "$(pnpm config get block-exotic-subdeps 2>/dev/null)" = false ] &&
+      fail "pnpm accepts git and tarball sources in transitive dependencies" "run this from a terminal that loaded your .zshrc" ||
+      ok "pnpm refuses git and tarball sources in transitive dependencies"
+  fi
+
+  if has yarn; then
+    [ "${YARN_ENABLE_SCRIPTS:-}" = false ] && [ -n "${YARN_NPM_MINIMAL_AGE_GATE:-}" ] &&
+      ok "yarn cannot run dependency build scripts and skips versions younger than $YARN_NPM_MINIMAL_AGE_GATE" ||
+      fail "yarn's install gates are not set (YARN_ENABLE_SCRIPTS, YARN_NPM_MINIMAL_AGE_GATE)" "run this from a terminal that loaded your .zshrc"
+  fi
+
+  if has bun; then
+    bunfig="$HOME/.bunfig.toml"
+    if grep -q -E '^[[:space:]]*ignoreScripts[[:space:]]*=[[:space:]]*true' "$bunfig" 2>/dev/null &&
+      [ "$(sed -n -E 's/^[[:space:]]*minimumReleaseAge[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$bunfig" 2>/dev/null)" -ge 604800 ] 2>/dev/null; then
+      ok "bun cannot run install scripts and skips versions younger than 7 days"
+    else
+      fail "~/.bunfig.toml does not block install scripts and versions younger than 7 days" "$DF/install.sh npm"
+    fi
+  fi
+
+  globals=$(npm ls -g --depth=0 --parseable 2>/dev/null | sed 1d | xargs -n1 basename 2>/dev/null | grep -v -x -E 'npm|corepack' | tr '\n' ' ' | sed 's/ *$//')
+  [ -z "$globals" ] &&
+    ok "No global npm packages besides npm itself" ||
+    warn "Global npm packages: $globals" "remove the ones you don't use: npm uninstall -g <name>"
+else
+  info "npm is not installed"
+fi
+
+section "8. Credentials on disk"
+
+clean=1
+for file in .netrc .git-credentials .aws/credentials .pypirc .gem/credentials; do
+  if [ -e "$HOME/$file" ]; then
+    fail "Credentials file on disk: ~/$file" "move the secret into 1Password, then delete the file"
+    clean=0
+  fi
+done
+if [ -f "$HOME/.npmrc" ] && grep -q -E '^[[:space:]]*([^#;=[:space:]]*:)?(_authToken|_auth|_password)[[:space:]]*=[[:space:]]*"?[^"$[:space:]]' "$HOME/.npmrc"; then
+  fail "~/.npmrc holds a registry token" "move it into 1Password and pass it at run time with op run"
+  clean=0
+fi
+if [ -f "$HOME/.config/gh/hosts.yml" ] && grep -q 'oauth_token' "$HOME/.config/gh/hosts.yml"; then
+  fail "The GitHub CLI token is stored in a plain file" "gh auth logout, then gh auth login again (it uses the Keychain)"
+  clean=0
+fi
+if [ -f "$HOME/.docker/config.json" ] && grep -q '"auth"' "$HOME/.docker/config.json"; then
+  fail "Docker registry passwords are stored in a plain file" "set \"credsStore\": \"osxkeychain\" in ~/.docker/config.json and log in again"
+  clean=0
+fi
+[ "$clean" -eq 1 ] && ok "No plaintext credential files or tokens found"
+
+section "9. AI agents"
+
+settings="$HOME/.claude/settings.json"
+if [ -f "$settings" ] && has jq; then
+  [ "$(jq -r '.sandbox.enabled' "$settings")" = true ] &&
+    ok "Claude Code runs commands in its sandbox" ||
+    fail "Claude Code's sandbox is off" "relink your dotfiles: $DF/install.sh claude"
+  [ "$(jq -r '.sandbox.failIfUnavailable' "$settings")" = true ] &&
+    ok "Claude Code refuses to start if the sandbox can't" ||
+    warn "Claude Code would run without its sandbox if it can't start" "set sandbox.failIfUnavailable to true"
+  if [ "$(jq -r '.permissions.defaultMode' "$settings")" = bypassPermissions ]; then
+    fail "Claude Code skips every permission check (defaultMode is bypassPermissions)" "remove permissions.defaultMode bypassPermissions from ~/.claude/settings.json"
+  elif jq -e '.permissions.ask | index("Bash(dangerouslyDisableSandbox:true)")' "$settings" >/dev/null; then
+    ok "Claude Code asks before running anything outside the sandbox"
+  elif jq -e '.sandbox.allowUnsandboxedCommands == false
+    and all(.sandbox.excludedCommands[]?; . != "*" and (test("^(bash|sh|zsh|python|python3|node|bun|deno|ruby|perl) \\*$") | not))' "$settings" >/dev/null; then
+    ok "Claude Code runs nothing outside the sandbox except the excluded commands"
+  elif jq -e '.permissions.defaultMode == "auto" and .autoMode.classifyAllShell == true
+    and all(.autoMode.environment, .autoMode.allow, .autoMode.soft_deny, .autoMode.hard_deny; . == null or any(.[]; . == "$defaults"))' "$settings" >/dev/null; then
+    ok "Auto mode reviews every shell command, with the built-in rules kept"
+  else
+    fail "Claude Code can run commands outside the sandbox with nothing checking them" \
+      'add Bash(dangerouslyDisableSandbox:true) to permissions.ask; or set sandbox.allowUnsandboxedCommands to false with no "*" or whole-interpreter entry (like "bash *") in sandbox.excludedCommands; or use permissions.defaultMode auto with autoMode.classifyAllShell true and "$defaults" in every autoMode list you set (environment, allow, soft_deny, hard_deny)'
+  fi
+  jq -e '[.sandbox.credentials.files[]?.path] | index("~/.ssh")' "$settings" >/dev/null &&
+    ok "Sandboxed commands cannot read ~/.ssh, ~/.aws and the other credential folders" ||
+    fail "Sandboxed commands can read your credential folders" "relink your dotfiles: $DF/install.sh claude"
+  jq -e '[.permissions.ask[]? | select(startswith("mcp__"))] | length > 0' "$settings" >/dev/null &&
+    ok "Connected apps (MCP) ask before acting" ||
+    warn "Connected apps like Gmail or Asana can act without asking" "run /mcp in Claude Code and add each server name to permissions.ask"
+  days=$(jq -r '.cleanupPeriodDays // 30' "$settings")
+  [ "$days" -le 14 ] 2>/dev/null &&
+    ok "Claude Code deletes transcripts after $days days" ||
+    warn "Claude Code keeps transcripts for $days days" "set cleanupPeriodDays to 14 or less"
+else
+  warn "Could not read the Claude Code settings" "check that ~/.claude/settings.json exists and jq is installed"
+fi
+
+template="$DOTFILES/codex/config.toml"
+if [ -f "$HOME/.codex/config.toml" ] && [ -f "$template" ]; then
+  # Only the profile named by default_permissions applies; denies in other profiles block nothing.
+  denies='
+import json, sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    conf = tomllib.load(f)
+def walk(table, path):
+    for key, value in table.items():
+        if isinstance(value, dict):
+            walk(value, path + [key])
+        elif value in ("deny", "read"):
+            print(json.dumps(key) + " = " + value + ("" if path == ["filesystem"] else " in " + ".".join(path)))
+walk(conf.get("permissions", {}).get(conf.get("default_permissions"), {}), [])
+'
+  if python3 -c 'import tomllib' 2>/dev/null; then
+    python3 -I -c "$denies" "$template" >"$TMP/codex-want" 2>/dev/null &&
+      python3 -I -c "$denies" "$HOME/.codex/config.toml" >"$TMP/codex-have" 2>/dev/null
+  else
+    sed -n -E 's/^("[^"]+") = "(deny|read)".*/\1 = \2/p' "$template" >"$TMP/codex-want" &&
+      sed -n -E 's/^("[^"]+") = "(deny|read)".*/\1 = \2/p' "$HOME/.codex/config.toml" >"$TMP/codex-have"
+  fi
+  if [ $? -ne 0 ]; then
+    warn "Could not read the Codex config" "check ~/.codex/config.toml and $(short "$template") are valid TOML"
+  else
+    sort -u "$TMP/codex-want" -o "$TMP/codex-want"
+    sort -u "$TMP/codex-have" -o "$TMP/codex-have"
+    gap=$(comm -23 "$TMP/codex-want" "$TMP/codex-have" | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+    [ -z "$gap" ] &&
+      ok "Codex blocks every credential path and protects every dotfiles path the template does" ||
+      fail "Codex is missing these protections from the template: $gap" "copy those entries from $(short "$template") into the default_permissions profile in ~/.codex/config.toml"
+  fi
+fi
+
+section "10. Secrets in your projects"
+
+for dir in ${SECURITY_CHECK_PROJECTS:-$HOME/Dev}; do
+  if [ ! -d "$dir" ]; then
+    warn "Projects folder not found: $(short "$dir")" "set SECURITY_CHECK_PROJECTS to your projects folder"
+    continue
+  fi
+  find "$dir" -maxdepth 6 -type f -name '.env*' ! -name '*.example' ! -name '*.sample' ! -name '*.template' \
+    ! -name '*.op' ! -name '.envrc' ! -path '*/node_modules/*' 2>/dev/null >"$TMP/env"
+  if [ -s "$TMP/env" ]; then
+    while IFS= read -r file; do
+      fail "Env file with secrets: $(short "$file")" "move the values into 1Password, keep op:// references in .env.op, delete the file"
+    done <"$TMP/env"
+  else
+    ok "No env files with secrets under $(short "$dir")"
+  fi
+  find "$dir" -maxdepth 6 -type f \( -name 'id_rsa' -o -name 'id_ed25519' -o -name 'id_ecdsa' -o -name '*.p12' -o -name '*.pfx' \) \
+    ! -path '*/node_modules/*' 2>/dev/null >"$TMP/keys"
+  if [ -s "$TMP/keys" ]; then
+    while IFS= read -r file; do
+      warn "Key file in a project: $(short "$file")" "if it's a real key, move it into 1Password and delete the file"
+    done <"$TMP/keys"
+  else
+    ok "No private key files under $(short "$dir")"
+  fi
+done
+
+oks=$(wc -l <"$TMP/ok" | tr -d ' ')
+warns=$(wc -l <"$TMP/warn" | tr -d ' ')
+fails=$(wc -l <"$TMP/fail" | tr -d ' ')
+
+printf '\n%sSummary%s  %s%s ok%s, %s%s to look at%s, %s%s to fix%s\n' "$B" "$N" "$G" "$oks" "$N" "$Y" "$warns" "$N" "$R" "$fails" "$N"
+if [ "$fails" -gt 0 ]; then
+  printf '\n%sFix these:%s\n' "$R" "$N"
+  while IFS='|' read -r msg fix; do
+    printf '  - %s\n' "$msg"
+    [ -z "$fix" ] || printf '    %s%s%s\n' "$D" "$fix" "$N"
+  done <"$TMP/fail"
+fi
+if [ "$warns" -gt 0 ]; then
+  printf '\n%sLook at these%s (how to fix is under each one above):\n' "$Y" "$N"
+  while IFS='|' read -r msg _; do
+    printf '  - %s\n' "$msg"
+  done <"$TMP/warn"
+fi
+[ "$fails" -eq 0 ] && [ "$warns" -eq 0 ] && printf '\nEverything matches the secure setup.\n'
+printf '\n%sNot checked here: LuLu rules, ESET settings, your iPhone, and your 1Password and Apple account security.%s\n' "$D" "$N"
+
+[ "$fails" -eq 0 ]

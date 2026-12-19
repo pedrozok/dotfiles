@@ -1,0 +1,67 @@
+# syntax=docker/sandbox-kit:3
+# Docker Sandboxes kit (v3 mixin) that ships my Codex CLI config into a
+# sandbox built from the v3 `codex` workload. Canonical copies live under
+# files/home; install.sh and codex/install.sh symlink the host's ~/.codex and
+# ~/.agents to them, so this tree is the single source of truth. Everything
+# in here must be a real file - symlinks do not resolve inside the microVM.
+#
+# codex-kit.dockerfile copies files/home into /home/agent, except
+# config.toml: the codex workload rewrites ~/.codex/config.toml in an install
+# hook, so the kit stages mine and merges it into the seeded one below. Mine
+# wins on every top-level key and whole table it sets. TOML top-level keys
+# must precede every table, so the merge writes both files' top-level keys
+# first and both files' tables after them.
+#
+# hooks.json and hooks/ are left out on purpose. The PreToolUse hook runs a
+# shell command with the agent's privileges, and an agent inside the sandbox
+# can rewrite ~/.codex/hooks.json to hook arbitrary commands into every tool
+# call - a persistence mechanism. The host's full config.toml is also left out:
+# it is machine state (absolute /Users paths, project trust levels, plugin
+# marketplaces, the trusted-hook hash), not portable config, and stays in
+# codex/. files/home/.codex/config.toml ships only the portable filesystem
+# permission profile, so a codex sandbox keeps the host's .env / secret-file
+# deny rules instead of running with no profile at all.
+#
+# Opt in to the hooks only if you accept that, by materializing them into the
+# kit tree:
+#
+#   cp ../../codex/hooks.json files/home/.codex/hooks.json
+#   cp -R ../../codex/hooks files/home/.codex/hooks
+#
+# Then recreate existing sandboxes (sbx rm <name>) to pick it up.
+schemaVersion: "3"
+kind: mixin
+displayName: Codex CLI config
+description: Personal Codex CLI AGENTS.md, skills, and command rules.
+
+# Orders this kit's install hook after the workload's config seed.
+requires: ["codex"]
+
+capabilities:
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -e
+            cfg=/home/agent/.codex/config.toml
+            mine=/usr/local/share/codex-kit/config.toml
+            # TOML rejects a key or table defined twice, so mine replaces the seeded one.
+            awk '
+              FNR == 1 { table = ""; skip = 0 }
+              /^[[:space:]]*\[/ { table = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", table) }
+              NR == FNR {
+                if (table != "") tables[table] = 1
+                else if (/^[[:space:]]*[^#[:space:]][^=]*=/) { k = $0; sub(/[[:space:]]*=.*/, "", k); gsub(/^[[:space:]]+/, "", k); keys[k] = 1 }
+                next
+              }
+              table != "" { if (!(table in tables)) print; next }
+              /^[[:space:]]*[^#[:space:]][^=]*=/ { k = $0; sub(/[[:space:]]*=.*/, "", k); gsub(/^[[:space:]]+/, "", k); skip = (k in keys) }
+              !skip { print }
+            ' "$mine" "$cfg" > "$cfg.seed"
+            keys() { awk '/^[[:space:]]*\[/ { exit } { print }' "$1"; }
+            tables() { awk '/^[[:space:]]*\[/ { t = 1 } t { print }' "$1"; }
+            { keys "$cfg.seed"; keys "$mine"; tables "$cfg.seed"; tables "$mine"; } > "$cfg.tmp"
+            rm "$cfg.seed"
+            mv "$cfg.tmp" "$cfg"
+          user: agent
+          description: Merge my config.toml into the one the codex workload seeds

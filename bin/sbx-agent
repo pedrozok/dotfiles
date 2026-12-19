@@ -1,0 +1,110 @@
+#!/bin/sh
+# Run an agent CLI in the Docker Sandbox for the current project. Invoked as
+# sbx-claude or sbx-codex (symlinks to this script); the invoked name picks
+# the agent and its kit.
+#
+# Derives the sandbox name from the current directory
+# (<agent>-<project>-<path hash>), creates the sandbox on first run with this
+# repo's kit, and attaches with `sbx run`. Re-runs reattach to the existing
+# sandbox; kit changes only reach a sandbox after `sbx rm <name>` and a fresh
+# run.
+#
+# Usage:
+#     sbx-claude | sbx-codex            create-or-attach for the current directory
+#     sbx-claude --name                 print the derived sandbox name and exit
+
+set -eu
+
+case "$(basename "$0")" in
+sbx-claude) agent=claude ;;
+sbx-codex) agent=codex ;;
+*)
+  printf 'run this as sbx-claude or sbx-codex, not %s\n' "$(basename "$0")" >&2
+  exit 2
+  ;;
+esac
+
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --name ]; }; then
+  printf 'usage: %s [--name]\n' "$(basename "$0")" >&2
+  exit 2
+fi
+
+# $0 may be a symlink into PATH; the kit path must resolve to the repo.
+self=$0
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case "$target" in
+  /*) self=$target ;;
+  *) self="$(dirname "$self")/$target" ;;
+  esac
+done
+repo="$(cd "$(dirname "$self")/.." && pwd -P)"
+kit="$repo/sbx/$agent-kit"
+
+dir=$(pwd -P)
+project=$(basename "$dir" | tr '[:upper:]' '[:lower:]' \
+  | sed -e 's/[^a-z0-9]/-/g' -e 's/--*/-/g' -e 's/^-*//' | cut -c1-40 | sed 's/-*$//')
+[ -n "$project" ] || project=root
+# Folder names alone collide (a/app and b/App), and sbx caps names at 63
+# characters.
+hash=$(printf '%s' "$dir" | shasum | cut -c1-8)
+name="$agent-$project-$hash"
+
+if [ "${1:-}" = "--name" ]; then
+  printf '%s\n' "$name"
+  exit 0
+fi
+
+if ! command -v sbx >/dev/null 2>&1; then
+  printf 'sbx not found. Install Docker Sandboxes first: https://docs.docker.com/ai/sandboxes/\n' >&2
+  exit 1
+fi
+
+# The workspace bind mount shares the project's .git with the sandbox, and the
+# sandbox never sees ~/.gitconfig.local - so commits made inside it would carry
+# the sandbox's default identity. Seed the host identity into the repo-local
+# config once; a project that already sets its own identity is left alone.
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  for key in user.name user.email; do
+    git config --local "$key" >/dev/null 2>&1 && continue
+    value=$(git config "$key" 2>/dev/null) || continue
+    git config --local "$key" "$value"
+    printf 'git    %s = %s (repo-local, so in-sandbox commits are yours)\n' "$key" "$value"
+  done
+fi
+
+sandbox_exists() {
+  sbx ls 2>/dev/null | awk -v n="$name" '$1 == n { found = 1 } END { exit found ? 0 : 1 }'
+}
+
+if sandbox_exists; then
+  printf 'Reattaching to %s (workspaces and config baked at creation; sbx rm %s to pick up changes)\n' "$name" "$name"
+  exec sbx run "$agent" --name "$name"
+fi
+
+if ! sbx run --help 2>&1 | grep -q -- '--kit'; then
+  printf 'this sbx has no --kit support; update Docker Sandboxes\n' >&2
+  exit 1
+fi
+
+# The host runs these the next time it opens the project (git hooks and
+# config such as core.fsmonitor, agent settings and MCP servers), so the
+# sandbox only gets to read them.
+set --
+for path in .git/config .git/hooks .claude .mcp.json; do
+  [ -e "$path" ] && set -- "$@" "$dir/$path:ro"
+done
+
+# Extra read-only workspaces are opt-in (SBX_SHARE="$HOME/Downloads" sbx-claude):
+# everything mounted is readable by the agent and by any code it runs. Only at
+# creation: sbx refuses workspace arguments for a sandbox that already exists.
+for share in ${SBX_SHARE:-}; do
+  [ -d "$share" ] || continue
+  printf 'Sharing %s with the sandbox (read-only)\n' "$share"
+  set -- "$@" "$share:ro"
+done
+
+printf 'Creating %s with kit %s\n' "$name" "$kit"
+# The default shared skills store links every skill in it beside the ones the
+# kit ships; the sandbox gets the kit's skills only.
+exec sbx run "$agent" --name "$name" --skills off --kit "$kit" . "$@"

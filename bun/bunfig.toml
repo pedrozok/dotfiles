@@ -1,0 +1,5 @@
+# A project's bunfig.toml overrides these; the bun function in .zshrc passes
+# --minimum-release-age on the command line, which a project file cannot.
+[install]
+ignoreScripts = true
+minimumReleaseAge = 604800

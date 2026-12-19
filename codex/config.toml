@@ -1,0 +1,82 @@
+# Template seeded into ~/.codex/config.toml once, then owned by the live
+# machine - Codex writes trust levels, marketplaces, plugin and hook state
+# into it. Keep this file free of machine state: no absolute paths, no
+# [projects] trust entries, no hashes.
+model = "gpt-5.6-sol"
+model_reasoning_effort = "high"
+service_tier = "default"
+personality = "pragmatic"
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+default_permissions = "personal"
+
+[permissions.personal.filesystem]
+glob_scan_max_depth = 8
+":minimal" = "read"
+":root" = "read"
+":tmpdir" = "write"
+":slash_tmp" = "write"
+"~/.ssh" = "deny"
+"~/.aws" = "deny"
+"~/.kube" = "deny"
+"~/.gnupg" = "deny"
+"~/.docker/config.json" = "deny"
+"~/.npmrc" = "deny"
+"~/.netrc" = "deny"
+"~/.config/gh/hosts.yml" = "deny"
+"~/.azure" = "deny"
+"~/.config/gcloud" = "deny"
+"~/.config/op" = "deny"
+"~/.terraform.d" = "deny"
+"~/.git-credentials" = "deny"
+"~/.zsh_history" = "deny"
+"~/.zshrc.local" = "deny"
+"~/.local/state/nvim/undo" = "deny"
+"~/.codex/auth.json" = "deny"
+"~/Documents" = "deny"
+"~/Desktop" = "deny"
+"~/Downloads" = "deny"
+# This repo's files run outside the sandbox through their links in $HOME, so
+# Codex working here must not rewrite them. Adjust if the repo lives elsewhere.
+"~/Dev/_tools/dotfiles/.zshrc" = "read"
+"~/Dev/_tools/dotfiles/.gitconfig" = "read"
+"~/Dev/_tools/dotfiles/.tmux.conf" = "read"
+"~/Dev/_tools/dotfiles/Brewfile" = "read"
+"~/Dev/_tools/dotfiles/install.sh" = "read"
+"~/Dev/_tools/dotfiles/uninstall.sh" = "read"
+"~/Dev/_tools/dotfiles/.claude" = "read"
+"~/Dev/_tools/dotfiles/.git" = "read"
+"~/Dev/_tools/dotfiles/bin" = "read"
+"~/Dev/_tools/dotfiles/bun" = "read"
+"~/Dev/_tools/dotfiles/codex" = "read"
+"~/Dev/_tools/dotfiles/ghostty" = "read"
+"~/Dev/_tools/dotfiles/npm" = "read"
+"~/Dev/_tools/dotfiles/nvim" = "read"
+"~/Dev/_tools/dotfiles/opencode" = "read"
+"~/Dev/_tools/dotfiles/sbx" = "read"
+
+[permissions.personal.filesystem.":workspace_roots"]
+"." = "write"
+"**/.env" = "deny"
+"**/.env.local" = "deny"
+"**/.env.*.local" = "deny"
+"**/.env.production" = "deny"
+"**/.env.prod" = "deny"
+"**/.env.staging" = "deny"
+"**/.env.development" = "deny"
+"**/.env.dev" = "deny"
+"**/.env.test" = "deny"
+"**/.env.bak" = "deny"
+"**/.env.backup" = "deny"
+"**/.env.preview" = "deny"
+"**/.env.ci" = "deny"
+"**/.env.qa" = "deny"
+"**/.env.uat" = "deny"
+"**/.env.keys" = "deny"
+"**/.env.vault" = "deny"
+"**/.envrc" = "deny"
+"**/*.env" = "deny"
+
+[tui]
+status_line = ["model-with-reasoning", "project-name", "git-branch", "approval-mode", "context-remaining", "five-hour-limit", "weekly-limit"]
+status_line_use_colors = true
